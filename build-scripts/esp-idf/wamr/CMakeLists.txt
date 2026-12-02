@@ -1,6 +1,11 @@
 # Copyright (C) 2021 Intel Corporation and others.  All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+set (WAMR_BUILD_GC 1)
+set (WAMR_BUILD_REF_TYPES 1)
+set (WAMR_BUILD_LIBC_WASI 0)
+set (WAMR_BUILD_LIB_PTHREAD 0)
+
 # Set WAMR's build options
 if (NOT CMAKE_BUILD_EARLY_EXPANSION)
 
