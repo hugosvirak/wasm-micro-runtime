@@ -5,6 +5,11 @@ cmake_minimum_required (VERSION 3.14)
 
 option(BUILD_SHARED_LIBS "Build using shared libraries" OFF)
 
+set (WAMR_BUILD_GC 1)
+set (WAMR_BUILD_REF_TYPES 1)
+set (WAMR_BUILD_LIBC_WASI 0)
+set (WAMR_BUILD_LIB_PTHREAD 0)
+
 if(ESP_PLATFORM)
   include (${COMPONENT_DIR}/build-scripts/esp-idf/wamr/CMakeLists.txt)
   return()
@@ -127,9 +132,8 @@ if (NOT DEFINED WAMR_BUILD_ALLOC_WITH_USER_DATA)
   set (WAMR_BUILD_ALLOC_WITH_USER_DATA 1)
 endif ()
 
-if (NOT DEFINED WAMR_BUILD_GC)
-  set (WAMR_BUILD_GC 1)
-endif ()
+set (WAMR_BUILD_GC 1)
+set (WAMR_BUILD_REF_TYPES 1)
 
 set (WAMR_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 
