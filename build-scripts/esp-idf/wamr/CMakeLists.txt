@@ -1,11 +1,6 @@
 # Copyright (C) 2021 Intel Corporation and others.  All rights reserved.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-set (WAMR_BUILD_GC 1)
-set (WAMR_BUILD_REF_TYPES 1)
-set (WAMR_BUILD_LIBC_WASI 0)
-set (WAMR_BUILD_LIB_PTHREAD 0)
-
 # Set WAMR's build options
 if (NOT CMAKE_BUILD_EARLY_EXPANSION)
 
@@ -80,6 +75,12 @@ if (NOT CMAKE_BUILD_EARLY_EXPANSION)
   if (CONFIG_WAMR_ENABLE_LIB_PTHREAD)
     set (WAMR_BUILD_LIB_PTHREAD 1)
   endif ()
+
+  set (WAMR_BUILD_GC 1)
+  set (WAMR_BUILD_REF_TYPES 1)
+  set (WAMR_BUILD_LIBC_WASI 0)
+  set (WAMR_BUILD_LIB_PTHREAD 0)
+  set (WAMR_BUILD_SHARED_MEMORY 0)
 
   set (WAMR_ROOT_DIR ${CMAKE_CURRENT_LIST_DIR}/../../..)
   include (${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
