@@ -793,12 +793,14 @@ wasm_runtime_full_init_internal(RuntimeInitArgs *init_args)
 #if WASM_ENABLE_FAST_JIT != 0
     jit_options.code_cache_size = init_args->fast_jit_code_cache_size;
 #endif
-
+printf("%lld\n", 11111);
 #if WASM_ENABLE_GC != 0
-    uint32 gc_heap_size = init_args->gc_heap_size;
-    if (gc_heap_size > 0) {
-        gc_heap_size_default = gc_heap_size;
-    }
+    printf("%lld\n", 2222);
+
+    // uint32 gc_heap_size = init_args->gc_heap_size;
+    // if (gc_heap_size > 0) {
+    gc_heap_size_default = 8 * 1024; // gc_heap_size;
+    // }
 #endif
 
 #if WASM_ENABLE_JIT != 0
