@@ -50,6 +50,7 @@ gc_obj_malloc(void *heap_handle, uint64 size)
 {
     void *mem;
 
+    size = 1024;
     printf("%lld\n", size);
 
     if (size >= UINT32_MAX
