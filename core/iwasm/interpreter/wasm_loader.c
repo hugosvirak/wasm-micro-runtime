@@ -1218,72 +1218,81 @@ load_init_expr(WASMModule *module, const uint8 **p_buf, const uint8 *buf_end,
                                     struct_type->ref_type_map_count, field_idx);
                             }
 
-                            if (is_packed_type(field_type)) {
-                                field_type = VALUE_TYPE_I32;
-                            }
-
-                            if (!pop_const_expr_stack(
-                                    &const_expr_ctx, NULL, field_type,
-                                    field_ref_type, NULL,
-                                    &struct_init_values->fields[field_idx],
-#if WASM_ENABLE_EXTENDED_CONST_EXPR != 0
-                                    NULL,
-#endif
-                                    error_buf, error_buf_size)) {
-                                destroy_init_expr_data_recursive(
-                                    module, struct_init_values);
-                                goto fail;
-                            }
+                            if (is_packed_type(field_type)) {                                
+                                    field_type = VALUE_TYPE_I32;                                 
+                                }                                                                
+ 
+                                uint8 child_flag = 0;                                            
+                                uint8 child_gc_opcode = 0;                                       
+ 
+                                if (!pop_const_expr_stack(                                       
+                                        &const_expr_ctx, &child_flag, field_type,                
+                                        field_ref_type, &child_gc_opcode,                        
+                                        &struct_init_values->fields[field_idx],                  
+    #if WASM_ENABLE_EXTENDED_CONST_EXPR != 0                                                     
+                                        NULL,                                                    
+    #endif                                                                                       
+                                        error_buf, error_buf_size)) {                            
+                                    destroy_init_expr_data_recursive(                            
+                                        module, struct_init_values);                             
+                                    goto fail;                                                   
+                                }                                                                
+ 
+                                if (child_flag == WASM_OP_GC_PREFIX                              
+                                    && child_gc_opcode                                           
+                                           == WASM_OP_STRUCT_NEW_DEFAULT) {                      
+                                    struct_init_values->fields[field_idx].data =                 
+                                        NULL;                                                    
+                                }                                                                
+                            }                                                                    
+ 
+                            cur_value.data = struct_init_values;                                 
+                            wasm_set_refheaptype_typeidx(                                        
+                                &cur_ref_type.ref_ht_typeidx, false, type_idx);                  
+                            if (!push_const_expr_stack(                                          
+                                    &const_expr_ctx, flag, cur_ref_type.ref_type,                
+                                    &cur_ref_type, (uint8)opcode1, &cur_value,                   
+    #if WASM_ENABLE_EXTENDED_CONST_EXPR != 0                                                     
+                                    NULL,                                                        
+    #endif                                                                                       
+                                    error_buf, error_buf_size)) {                                
+                                destroy_init_expr_data_recursive(                                
+                                    module, struct_init_values);                                 
+                                goto fail;                                                       
+                            }                                                                    
+                            break;                                                               
+                        }                                                                        
+                        case WASM_OP_STRUCT_NEW_DEFAULT:                                         
+                        {                                                                        
+                            read_leb_uint32(p, p_end, cur_value.type_index);                     
+                            type_idx = cur_value.type_index;                                     
+ 
+                            if (!check_type_index(module, module->type_count,                    
+                                                  type_idx, error_buf,                           
+                                                  error_buf_size)) {                             
+                                goto fail;                                                       
+                            }                                                                    
+                            if (module->types[type_idx]->type_flag                               
+                                != WASM_TYPE_STRUCT) {                                           
+                                set_error_buf(error_buf, error_buf_size,                         
+                                              "unknown struct type");                            
+                                goto fail;                                                       
+                            }                                                                    
+ 
+                            cur_value.type_index = type_idx;                                     
+                            wasm_set_refheaptype_typeidx(                                        
+                                &cur_ref_type.ref_ht_typeidx, false, type_idx);                  
+                            if (!push_const_expr_stack(                                          
+                                    &const_expr_ctx, flag, cur_ref_type.ref_type,                
+                                    &cur_ref_type, (uint8)opcode1, &cur_value,                   
+    #if WASM_ENABLE_EXTENDED_CONST_EXPR != 0                                                     
+                                    NULL,                                                        
+    #endif                                                                                       
+                                    error_buf, error_buf_size)) {                                
+                                goto fail;                                                       
+                            }                                                                    
+                            break;                                                               
                         }
-
-                        cur_value.data = struct_init_values;
-                        wasm_set_refheaptype_typeidx(
-                            &cur_ref_type.ref_ht_typeidx, false, type_idx);
-                        if (!push_const_expr_stack(
-                                &const_expr_ctx, flag, cur_ref_type.ref_type,
-                                &cur_ref_type, (uint8)opcode1, &cur_value,
-#if WASM_ENABLE_EXTENDED_CONST_EXPR != 0
-                                NULL,
-#endif
-                                error_buf, error_buf_size)) {
-                            destroy_init_expr_data_recursive(
-                                module, struct_init_values);
-                            goto fail;
-                        }
-                        break;
-                    }
-                    case WASM_OP_STRUCT_NEW_DEFAULT:
-                    {
-                        read_leb_uint32(p, p_end, cur_value.type_index);
-                        type_idx = cur_value.type_index;
-
-                        if (!check_type_index(module, module->type_count,
-                                              type_idx, error_buf,
-                                              error_buf_size)) {
-                            goto fail;
-                        }
-                        if (module->types[type_idx]->type_flag
-                            != WASM_TYPE_STRUCT) {
-                            set_error_buf(error_buf, error_buf_size,
-                                          "unknown struct type");
-                            goto fail;
-                        }
-
-                        cur_value.type_index = type_idx;
-                        cur_value.data = NULL;
-                        wasm_set_refheaptype_typeidx(
-                            &cur_ref_type.ref_ht_typeidx, false, type_idx);
-                        if (!push_const_expr_stack(
-                                &const_expr_ctx, flag, cur_ref_type.ref_type,
-                                &cur_ref_type, (uint8)opcode1, &cur_value,
-#if WASM_ENABLE_EXTENDED_CONST_EXPR != 0
-                                NULL,
-#endif
-                                error_buf, error_buf_size)) {
-                            goto fail;
-                        }
-                        break;
-                    }
                     case WASM_OP_ARRAY_NEW:
                     case WASM_OP_ARRAY_NEW_DEFAULT:
                     case WASM_OP_ARRAY_NEW_FIXED:
