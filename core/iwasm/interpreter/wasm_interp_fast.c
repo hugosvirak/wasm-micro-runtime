@@ -399,6 +399,68 @@ wasm_interp_get_frame_ref(WASMInterpFrame *frame)
         for (ref_i = 0; ref_i < ref_n; ref_i++) \
             ref[ref_i] = 0;                     \
     } while (0)
+
+/**
+ * Move the frame_ref flags of a value of `cells` cells from slot `src` to
+ * slot `dst`, mirroring a value copy from frame_lp[src] to frame_lp[dst].
+ *
+ * The destination flags are always assigned (set or cleared) from the source,
+ * so that a non-reference value never inherits a stale reference flag from
+ * whatever previously lived in the destination slot. Otherwise the GC would
+ * later treat that number as an object pointer.
+ *
+ * - Negative offsets are constants: they are never references and have no
+ *   frame_ref entry, so they must not be read or written.
+ * - Slots below local_cell_num are params/locals: their flags describe the
+ *   declared local type and must never be cleared.
+ * - All source flags are read before any destination flag is written, so
+ *   overlapping src/dst ranges are handled correctly.
+ */
+static inline void
+move_frame_ref(uint8 *frame_ref, uint32 local_cell_num, int32 src, int32 dst,
+               uint32 cells)
+{
+    uint8 refs[4] = { 0 };
+    uint32 k;
+
+    bh_assert(cells <= 4);
+
+    if (src >= 0) {
+        for (k = 0; k < cells; k++) {
+            refs[k] = frame_ref[src + k];
+        }
+        for (k = 0; k < cells; k++) {
+            if ((uint32)src + k >= local_cell_num)
+                frame_ref[src + k] = 0;
+        }
+    }
+
+    if (dst >= 0) {
+        for (k = 0; k < cells; k++) {
+            if ((uint32)dst + k >= local_cell_num)
+                frame_ref[dst + k] = refs[k];
+        }
+    }
+}
+
+/**
+ * Clear the frame_ref flags of `count` cells starting at slot `start`,
+ * skipping params/locals whose flags must be kept.
+ */
+static inline void
+clear_frame_refs(uint8 *frame_ref, uint32 local_cell_num, int32 start,
+                 uint32 count)
+{
+    uint32 k;
+
+    if (start < 0)
+        return;
+
+    for (k = 0; k < count; k++) {
+        if ((uint32)start + k >= local_cell_num)
+            frame_ref[start + k] = 0;
+    }
+}
 #endif /* end of WASM_ENABLE_GC != 0 */
 
 #define read_uint32(p) \
@@ -864,7 +926,7 @@ trunc_f64_to_int(WASMModuleInstance *module, uint8 *frame_ip, uint32 *frame_lp,
 static bool
 copy_stack_values(WASMModuleInstance *module, uint32 *frame_lp, uint32 arity,
 #if WASM_ENABLE_GC != 0
-                  uint8 *frame_ref,
+                  uint8 *frame_ref, uint32 local_cell_num,
 #endif
                   uint32 total_cell_num, const uint8 *cells,
                   const int16 *src_offsets, const uint16 *dst_offsets)
@@ -911,21 +973,30 @@ copy_stack_values(WASMModuleInstance *module, uint32 *frame_lp, uint32 arity,
         src = src_offsets[i];
         if (cell == 1) {
             tmp_buf[buf_index] = frame_lp[src];
-#if WASM_ENABLE_GC != 0
-            tmp_ref_buf[buf_index] = frame_ref[src];
-            frame_ref[src] = 0;
-#endif
         }
         else {
             tmp_buf[buf_index] = frame_lp[src];
             tmp_buf[buf_index + 1] = frame_lp[src + 1];
-#if WASM_ENABLE_GC != 0
-            tmp_ref_buf[buf_index] = frame_ref[src];
-            tmp_ref_buf[buf_index + 1] = frame_ref[src + 1];
-            frame_ref[src] = 0;
-            frame_ref[src + 1] = 0;
-#endif
         }
+#if WASM_ENABLE_GC != 0
+        /* A negative src is a constant: it is never a reference and has no
+           frame_ref entry (frame_ref[src] would index before the array and
+           read/clobber operand stack memory). A src below local_cell_num is
+           a param/local whose flag must be kept. */
+        {
+            uint32 k, ref_cells = cell == 1 ? 1 : 2;
+            for (k = 0; k < ref_cells; k++) {
+                if (src >= 0) {
+                    tmp_ref_buf[buf_index + k] = frame_ref[src + k];
+                    if ((uint32)src + k >= local_cell_num)
+                        frame_ref[src + k] = 0;
+                }
+                else {
+                    tmp_ref_buf[buf_index + k] = 0;
+                }
+            }
+        }
+#endif
         buf_index += cell;
     }
 
@@ -936,18 +1007,22 @@ copy_stack_values(WASMModuleInstance *module, uint32 *frame_lp, uint32 arity,
         dst = dst_offsets[i];
         if (cell == 1) {
             frame_lp[dst] = tmp_buf[buf_index];
-#if WASM_ENABLE_GC != 0
-            frame_ref[dst] = tmp_ref_buf[buf_index];
-#endif
         }
         else {
             frame_lp[dst] = tmp_buf[buf_index];
             frame_lp[dst + 1] = tmp_buf[buf_index + 1];
-#if WASM_ENABLE_GC != 0
-            frame_ref[dst] = tmp_ref_buf[buf_index];
-            frame_ref[dst + 1] = tmp_ref_buf[buf_index + 1];
-#endif
         }
+#if WASM_ENABLE_GC != 0
+        /* Always assign (not just set) the destination flags, so a
+           non-reference value clears any stale flag left in the slot */
+        {
+            uint32 k, ref_cells = cell == 1 ? 1 : 2;
+            for (k = 0; k < ref_cells; k++) {
+                if ((uint32)dst + k >= local_cell_num)
+                    frame_ref[dst + k] = tmp_ref_buf[buf_index + k];
+            }
+        }
+#endif
         buf_index += cell;
     }
 
@@ -990,47 +1065,32 @@ fail:
             dst_offsets = (uint16 *)frame_ip;                              \
             frame_ip += arity * sizeof(uint16);                            \
             if (arity == 1) {                                              \
+                /* The br info only records each value's cell count, not   \
+                   whether it is a reference, so the ref flag must be      \
+                   moved from the source slot (not unconditionally set),   \
+                   otherwise a branch carrying an i32/i64/f32/f64 marks    \
+                   the destination as a GC root and the GC later treats    \
+                   the number as an object pointer. */                     \
                 if (cells[0] == 1) {                                       \
                     frame_lp[dst_offsets[0]] = frame_lp[src_offsets[0]];   \
-                    /* Ignore constants because they are not reference */  \
-                    if (src_offsets[0] >= 0) {                             \
-                        CLEAR_FRAME_REF((unsigned)(src_offsets[0]));       \
-                        SET_FRAME_REF(dst_offsets[0]);                     \
-                    }                                                      \
                 }                                                          \
                 else if (cells[0] == 2) {                                  \
                     int64 tmp_i64 =                                        \
                         GET_I64_FROM_ADDR(frame_lp + src_offsets[0]);      \
                     PUT_I64_TO_ADDR(frame_lp + dst_offsets[0], tmp_i64);   \
-                    /* Ignore constants because they are not reference */  \
-                    if (src_offsets[0] >= 0) {                             \
-                        CLEAR_FRAME_REF((unsigned)src_offsets[0]);         \
-                        CLEAR_FRAME_REF((unsigned)(src_offsets[0] + 1));   \
-                        SET_FRAME_REF((unsigned)dst_offsets[0]);           \
-                        SET_FRAME_REF((unsigned)(dst_offsets[0] + 1));     \
-                    }                                                      \
                 }                                                          \
                 else if (cells[0] == 4) {                                  \
                     V128 tmp_v128 =                                        \
                         GET_V128_FROM_ADDR(frame_lp + src_offsets[0]);     \
                     PUT_V128_TO_ADDR(frame_lp + dst_offsets[0], tmp_v128); \
-                    /* Ignore constants because they are not reference */  \
-                    if (src_offsets[0] >= 0) {                             \
-                        CLEAR_FRAME_REF((unsigned)src_offsets[0]);         \
-                        CLEAR_FRAME_REF((unsigned)(src_offsets[0] + 1));   \
-                        CLEAR_FRAME_REF((unsigned)(src_offsets[0] + 2));   \
-                        CLEAR_FRAME_REF((unsigned)(src_offsets[0] + 3));   \
-                        SET_FRAME_REF((unsigned)dst_offsets[0]);           \
-                        SET_FRAME_REF((unsigned)(dst_offsets[0] + 1));     \
-                        SET_FRAME_REF((unsigned)(dst_offsets[0] + 2));     \
-                        SET_FRAME_REF((unsigned)(dst_offsets[0] + 3));     \
-                    }                                                      \
                 }                                                          \
+                move_frame_ref(frame_ref, local_cell_num, src_offsets[0],  \
+                               dst_offsets[0], cells[0]);                  \
             }                                                              \
             else {                                                         \
                 if (!copy_stack_values(module, frame_lp, arity, frame_ref, \
-                                       total_cell, cells, src_offsets,     \
-                                       dst_offsets))                       \
+                                       local_cell_num, total_cell, cells,  \
+                                       src_offsets, dst_offsets))          \
                     goto got_exception;                                    \
             }                                                              \
         }                                                                  \
@@ -1280,15 +1340,20 @@ wasm_interp_call_func_native(WASMModuleInstance *module_inst,
 
 #if WASM_ENABLE_GC != 0
     func_type = cur_func->u.func_import->func_type;
-    if (func_type->result_count
-        && wasm_is_type_reftype(func_type->types[cur_func->param_count])
-        && !wasm_is_reftype_i31ref(func_type->types[cur_func->param_count])) {
+    if (func_type->result_count) {
+        uint8 is_ref =
+            (wasm_is_type_reftype(func_type->types[cur_func->param_count])
+             && !wasm_is_reftype_i31ref(
+                 func_type->types[cur_func->param_count]))
+                ? 1
+                : 0;
+        uint32 k;
+
+        /* Assign (not just set) the flags of the caller's result slot, so
+           a non-reference result clears any stale flag left there */
         frame_ref = prev_frame->frame_ref + prev_frame->ret_offset;
-#if UINTPTR_MAX == UINT64_MAX
-        *frame_ref = *(frame_ref + 1) = 1;
-#else
-        *frame_ref = 1;
-#endif
+        for (k = 0; k < cur_func->ret_cell_num; k++)
+            frame_ref[k] = is_ref;
     }
 #endif
 
@@ -1720,29 +1785,41 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                         || ret_types[ret_idx] == VALUE_TYPE_F64) {
                         PUT_I64_TO_ADDR(prev_frame->lp + ret_offset,
                                         GET_OPERAND(uint64, I64, off));
+#if WASM_ENABLE_GC != 0
+                        /* Not a reference: clear any stale flag in the
+                           caller's result slot */
+                        *(prev_frame->frame_ref + ret_offset) = 0;
+                        *(prev_frame->frame_ref + ret_offset + 1) = 0;
+#endif
                         ret_offset += 2;
                     }
                     else if (ret_types[ret_idx] == VALUE_TYPE_V128) {
                         PUT_V128_TO_ADDR(prev_frame->lp + ret_offset,
                                          GET_OPERAND_V128(off));
+#if WASM_ENABLE_GC != 0
+                        memset(prev_frame->frame_ref + ret_offset, 0, 4);
+#endif
                         ret_offset += 4;
                     }
 #if WASM_ENABLE_GC != 0
                     else if (wasm_is_type_reftype(ret_types[ret_idx])) {
+                        uint8 is_ref =
+                            wasm_is_reftype_i31ref(ret_types[ret_idx]) ? 0 : 1;
                         PUT_REF_TO_ADDR(prev_frame->lp + ret_offset,
                                         GET_OPERAND(void *, REF, off));
-                        if (!wasm_is_reftype_i31ref(ret_types[ret_idx])) {
-                            *(prev_frame->frame_ref + ret_offset) = 1;
+                        *(prev_frame->frame_ref + ret_offset) = is_ref;
 #if UINTPTR_MAX == UINT64_MAX
-                            *(prev_frame->frame_ref + ret_offset + 1) = 1;
+                        *(prev_frame->frame_ref + ret_offset + 1) = is_ref;
 #endif
-                        }
                         ret_offset += REF_CELL_NUM;
                     }
 #endif
                     else {
                         prev_frame->lp[ret_offset] =
                             GET_OPERAND(uint32, I32, off);
+#if WASM_ENABLE_GC != 0
+                        *(prev_frame->frame_ref + ret_offset) = 0;
+#endif
                         ret_offset++;
                     }
                 }
@@ -2719,7 +2796,15 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                         opnd_off = GET_OFFSET();
                         opnd_off_br = GET_OFFSET();
                         gc_obj = GET_REF_FROM_ADDR(frame_lp + opnd_off);
+                        /* The loader places the result in opnd_off_br for
+                           both the branch and the fall-through path, so the
+                           value and its ref flag are always moved there.
+                           (Previously the flag was only set when branching,
+                           leaving the fall-through result unrooted when the
+                           operand came from a local.) */
                         PUT_REF_TO_ADDR(frame_lp + opnd_off_br, gc_obj);
+                        move_frame_ref(frame_ref, local_cell_num, opnd_off,
+                                       opnd_off_br, REF_CELL_NUM);
 
                         if (!gc_obj) {
                             /*
@@ -2739,10 +2824,6 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                                 || ((opcode == WASM_OP_BR_ON_CAST_FAIL)
                                     && ((castflags == 0)
                                         || (castflags == 1)))) {
-                                CLEAR_FRAME_REF(opnd_off);
-                                if (!wasm_is_reftype_i31ref(heap_type)) {
-                                    SET_FRAME_REF(opnd_off_br);
-                                }
                                 goto recover_br_info;
                             }
                         }
@@ -2764,15 +2845,12 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                             if ((castable && (opcode == WASM_OP_BR_ON_CAST))
                                 || (!castable
                                     && (opcode == WASM_OP_BR_ON_CAST_FAIL))) {
-                                CLEAR_FRAME_REF(opnd_off);
-                                if (!wasm_is_reftype_i31ref(heap_type)) {
-                                    SET_FRAME_REF(opnd_off_br);
-                                }
                                 goto recover_br_info;
                             }
                         }
                         SKIP_BR_INFO();
 
+                        (void)heap_type;
                         (void)heap_type_dst;
                         HANDLE_OP_END();
                     }
@@ -4946,13 +5024,9 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                 frame_lp[addr2] = frame_lp[addr1];
 
 #if WASM_ENABLE_GC != 0
-                /* Ignore constants because they are not reference */
-                if (addr1 >= 0) {
-                    if (*FRAME_REF(addr1)) {
-                        CLEAR_FRAME_REF(addr1);
-                        SET_FRAME_REF(addr2);
-                    }
-                }
+                /* Move the flag, also clearing a stale flag in addr2 when
+                   the copied value is not a reference */
+                move_frame_ref(frame_ref, local_cell_num, addr1, addr2, 1);
 #endif
 
                 HANDLE_OP_END();
@@ -4967,13 +5041,9 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                                 GET_I64_FROM_ADDR(frame_lp + addr1));
 
 #if WASM_ENABLE_GC != 0
-                /* Ignore constants because they are not reference */
-                if (addr1 >= 0) {
-                    if (*FRAME_REF(addr1)) {
-                        CLEAR_FRAME_REF(addr1);
-                        SET_FRAME_REF(addr2);
-                    }
-                }
+                /* Move both cells' flags: on 32-bit targets an i64/f64 must
+                   clear any stale flags, on 64-bit targets a ref spans both */
+                move_frame_ref(frame_ref, local_cell_num, addr1, addr2, 2);
 #endif
 
                 HANDLE_OP_END();
@@ -4988,13 +5058,8 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                                  GET_V128_FROM_ADDR(frame_lp + addr1));
 
 #if WASM_ENABLE_GC != 0
-                /* Ignore constants because they are not reference */
-                if (addr1 >= 0) {
-                    if (*FRAME_REF(addr1)) {
-                        CLEAR_FRAME_REF(addr1);
-                        SET_FRAME_REF(addr2);
-                    }
-                }
+                /* A v128 is never a reference: just clear stale flags */
+                move_frame_ref(frame_ref, local_cell_num, -1, addr2, 4);
 #endif
 
                 HANDLE_OP_END();
@@ -5024,7 +5089,7 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
 
                 if (!copy_stack_values(module, frame_lp, values_count,
 #if WASM_ENABLE_GC != 0
-                                       frame_ref,
+                                       frame_ref, local_cell_num,
 #endif
                                        total_cell, cells, src_offsets,
                                        dst_offsets))
@@ -5032,6 +5097,28 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
 
                 HANDLE_OP_END();
             }
+
+#if WASM_ENABLE_GC != 0
+            /* In fast-interp, the loader resolves `drop` at load time and
+               normally emits nothing. With GC it emits WASM_OP_DROP only to
+               clear the ref flags of slots that become dead while still
+               flagged as references:
+                 - a dropped reference operand,
+                 - operands discarded by a branch, cleared at the branch
+                   target (block end / loop head).
+               Otherwise the slot is reused for a non-reference value while
+               still flagged, and the GC treats that number as a pointer.
+               Format: start slot (int16), cell count (uint16). */
+            HANDLE_OP(WASM_OP_DROP)
+            {
+                int32 clear_start = GET_OFFSET();
+                uint32 clear_count = (uint16)GET_OFFSET();
+
+                clear_frame_refs(frame_ref, local_cell_num, clear_start,
+                                 clear_count);
+                HANDLE_OP_END();
+            }
+#endif
 
             HANDLE_OP(WASM_OP_SET_LOCAL)
             {
@@ -7526,7 +7613,10 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
         HANDLE_OP(WASM_OP_F64_LOAD)
         HANDLE_OP(EXT_OP_GET_LOCAL_FAST)
         HANDLE_OP(WASM_OP_GET_LOCAL)
+#if WASM_ENABLE_GC == 0
+        /* With GC, WASM_OP_DROP clears dead ref flags, see its handler */
         HANDLE_OP(WASM_OP_DROP)
+#endif
         HANDLE_OP(WASM_OP_DROP_64)
         HANDLE_OP(WASM_OP_BLOCK)
         HANDLE_OP(WASM_OP_LOOP)

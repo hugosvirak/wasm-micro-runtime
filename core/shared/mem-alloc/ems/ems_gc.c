@@ -207,12 +207,22 @@ gc_add_root(void *heap_p, gc_object_t obj)
         return GC_ERROR;
     }
 
-    hmu = obj_to_hmu(obj);
-
     if (!gci_is_heap_valid(heap)) {
         LOG_ERROR("vm_get_gc_handle_for_current_instance returns invalid heap");
         return GC_ERROR;
     }
+
+    /* Validate obj itself before obj_to_hmu(): it reads the memory just
+       before obj (to detect aligned allocations), which faults when a bogus
+       root (e.g. a number in a slot wrongly flagged as a reference) is not
+       a valid address */
+    if (!((gc_uint8 *)obj >= heap->base_addr + HMU_SIZE + OBJ_PREFIX_SIZE
+          && (gc_uint8 *)obj < heap->base_addr + heap->current_size)) {
+        LOG_ERROR("Obj is not a object in current instance heap: %p", obj);
+        return GC_ERROR;
+    }
+
+    hmu = obj_to_hmu(obj);
 
     if (!((gc_uint8 *)hmu >= heap->base_addr
           && (gc_uint8 *)hmu < heap->base_addr + heap->current_size)) {

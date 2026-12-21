@@ -8492,6 +8492,20 @@ typedef struct BranchBlock {
      * to copy the stack operands to the loop block's arguments in
      * wasm_loader_emit_br_info for opcode br. */
     uint16 start_dynamic_offset;
+#if WASM_ENABLE_GC != 0
+    /* Range [ref_clear_start, ref_clear_end) of dynamic slots holding
+     * reference operands that a branch to this block discards. Their ref
+     * flags must be cleared at the branch target (block end / loop head),
+     * otherwise the slots get reused for non-reference values while still
+     * flagged and the GC treats those numbers as object pointers.
+     * Empty when ref_clear_end <= ref_clear_start. */
+    uint16 ref_clear_start;
+    uint16 ref_clear_end;
+    /* Index of this loop in the function (loops only), used to carry the
+     * ranges above from the first traverse to the second, because a loop's
+     * branches are only seen after its head has been emitted. */
+    uint32 loop_idx;
+#endif
 #endif
 
     /* Indicate the operand stack is in polymorphic state.
@@ -8549,6 +8563,22 @@ typedef struct WASMLoaderContext {
 
     /* preserved local offset */
     int16 preserved_local_offset;
+
+#if WASM_ENABLE_GC != 0
+    /* Per-loop ref flag clear info recorded at each loop's end during the
+     * first traverse and emitted at the loop head in the second traverse,
+     * see BranchBlock::ref_clear_start/end. Indexed by loop_idx. */
+    struct LoopRefClear {
+        uint16 start;
+        uint16 end;
+        /* bit 0: emit the range below the loop params,
+           bit 1: emit the range above the loop params */
+        uint8 emit_mask;
+    } *loop_ref_clears;
+    uint32 loop_ref_clear_capacity;
+    /* Number of loops seen so far in the current traverse */
+    uint32 loop_count;
+#endif
 
     /* const buffer for i64 and f64 consts, note that the raw bytes
      * of i64 and f64 are the same, so we read an i64 value from an
@@ -8807,6 +8837,10 @@ wasm_loader_ctx_destroy(WASMLoaderContext *ctx)
             wasm_runtime_free(ctx->i32_consts);
         if (ctx->v128_consts)
             wasm_runtime_free(ctx->v128_consts);
+#if WASM_ENABLE_GC != 0
+        if (ctx->loop_ref_clears)
+            wasm_runtime_free(ctx->loop_ref_clears);
+#endif
 #endif
         wasm_runtime_free(ctx);
     }
@@ -9589,6 +9623,12 @@ wasm_loader_ctx_reinit(WASMLoaderContext *ctx)
     /* init preserved local offsets */
     ctx->preserved_local_offset = ctx->max_dynamic_offset;
 
+#if WASM_ENABLE_GC != 0
+    /* loops are numbered again in the second traverse, keep the
+       loop_ref_clears recorded in the first traverse */
+    ctx->loop_count = 0;
+#endif
+
     /* const buf is reserved */
     return true;
 }
@@ -9892,6 +9932,259 @@ apply_label_patch(WASMLoaderContext *ctx, uint8 depth, uint8 patch_type)
     }
 }
 
+#if WASM_ENABLE_GC != 0
+/*
+ * Reference flag (frame_ref) maintenance for the fast interpreter.
+ *
+ * The fast interpreter tracks which operand slots hold GC references in
+ * frame_ref, and the GC uses it as the root set. A flag is only cleared when
+ * the reference is consumed by an opcode, and writing a non-reference value
+ * to a slot does not clear it. So when a reference operand dies without
+ * being consumed (dropped, or discarded by a branch), its slot keeps the
+ * flag, gets reused for a number, and the GC then treats that number as an
+ * object pointer. For such cases the loader emits WASM_OP_DROP with a slot
+ * range, which the interpreter uses to clear the flags (see its handler).
+ */
+
+/* Whether `offset` is a dynamically allocated operand slot: not a constant
+ * (negative), not a param/local, and not a preserved local slot (in the first
+ * traverse preserved slots use INT16_MAX, in the second traverse they are
+ * allocated from the final max_dynamic_offset upwards). */
+static bool
+is_dynamic_operand_slot(const WASMLoaderContext *ctx, int16 offset)
+{
+    return offset >= ctx->start_dynamic_offset
+           && offset < ctx->max_dynamic_offset;
+}
+
+/* Emit an instruction clearing the ref flags of `count` slots from `start` */
+static void
+emit_clear_frame_refs(WASMLoaderContext *loader_ctx, int16 start, int32 count)
+{
+    if (count < 0)
+        count = 0;
+    emit_label(WASM_OP_DROP);
+    emit_operand(loader_ctx, start);
+    emit_operand(loader_ctx, (int16)(uint16)count);
+}
+
+/* Record the dynamic slots of the reference operands that a branch to
+ * `target` discards, i.e. the operands between the target's stack base and
+ * the branch values, so that their flags get cleared at the branch target. */
+static void
+record_branch_discarded_refs(WASMLoaderContext *ctx, BranchBlock *target,
+                             uint32 arity_cell_num)
+{
+    BranchBlock *block;
+    uint32 i, end;
+
+    /* Branching to the function block returns: the frame is freed */
+    if (target->label_type == LABEL_TYPE_FUNCTION)
+        return;
+
+    /* Skip unreachable code (any block between the current one and the
+       target in stack polymorphic state): the branch never executes, and
+       its operand offsets may be dummies */
+    for (block = ctx->frame_csp - 1; block >= target; block--) {
+        if (block->is_stack_polymorphic)
+            return;
+    }
+
+    if (ctx->stack_cell_num < target->stack_cell_num + arity_cell_num)
+        return;
+
+    end = ctx->stack_cell_num - arity_cell_num;
+    for (i = target->stack_cell_num; i < end;) {
+        uint8 type = ctx->frame_ref_bottom[i];
+        uint32 cell_num = wasm_value_type_cell_num(type);
+
+        if (cell_num == 0)
+            cell_num = 1;
+
+        if (wasm_is_type_reftype(type) && !wasm_is_reftype_i31ref(type)) {
+            int16 offset = ctx->frame_offset_bottom[i];
+
+            if (is_dynamic_operand_slot(ctx, offset)) {
+                uint16 slot_start = (uint16)offset;
+                uint16 slot_end = (uint16)(offset + cell_num);
+
+                if (target->ref_clear_end <= target->ref_clear_start) {
+                    target->ref_clear_start = slot_start;
+                    target->ref_clear_end = slot_end;
+                }
+                else {
+                    if (slot_start < target->ref_clear_start)
+                        target->ref_clear_start = slot_start;
+                    if (slot_end > target->ref_clear_end)
+                        target->ref_clear_end = slot_end;
+                }
+            }
+        }
+        i += cell_num;
+    }
+}
+
+/* Split the recorded range [start, end) around the slots that are live at
+ * the branch target, [win_start, win_end) (the block results, or the loop
+ * params), which must keep their flags. Returns a mask: bit 0 if the range
+ * below the window is non-empty, bit 1 if the range above it is. */
+static uint8
+get_ref_clear_mask(uint16 start, uint16 end, uint16 win_start, uint16 win_end)
+{
+    uint8 mask = 0;
+
+    if (end <= start)
+        return 0;
+    if (start < win_start)
+        mask |= 1;
+    if (end > win_end)
+        mask |= 2;
+    return mask;
+}
+
+static void
+emit_ref_clear_ranges(WASMLoaderContext *loader_ctx, uint8 mask, uint16 start,
+                      uint16 end, uint16 win_start, uint16 win_end)
+{
+    if (mask & 1) {
+        uint16 range_end = end < win_start ? end : win_start;
+        emit_clear_frame_refs(loader_ctx, (int16)start,
+                              (int32)range_end - (int32)start);
+    }
+    if (mask & 2) {
+        uint16 range_start = start > win_end ? start : win_end;
+        emit_clear_frame_refs(loader_ctx, (int16)range_start,
+                              (int32)end - (int32)range_start);
+    }
+}
+
+/* The slots live at a branch target: [*p_win_start, *p_win_end) */
+static void
+get_branch_target_window(BranchBlock *block, uint16 *p_win_start,
+                         uint16 *p_win_end)
+{
+    BlockType *block_type = &block->block_type;
+    uint8 *types = NULL;
+    WASMRefTypeMap *reftype_maps;
+    uint32 reftype_map_count, count, cell_num;
+
+    if (block->label_type == LABEL_TYPE_LOOP) {
+        count = block_type_get_param_types(block_type, &types, &reftype_maps,
+                                           &reftype_map_count);
+        cell_num = wasm_get_cell_num(types, count);
+        /* Loop params were copied to start_dynamic_offset, see
+           copy_params_to_dynamic_space (only done when there are params) */
+        *p_win_start =
+            count > 0 ? block->start_dynamic_offset : block->dynamic_offset;
+    }
+    else {
+        count = block_type_get_result_types(block_type, &types, &reftype_maps,
+                                            &reftype_map_count);
+        cell_num = wasm_get_cell_num(types, count);
+        /* Results are copied to dynamic_offset, see reserve_block_ret */
+        *p_win_start = block->dynamic_offset;
+    }
+    *p_win_end = (uint16)(*p_win_start + cell_num);
+}
+
+/* Called at a loop head, right where the loop's branches land.
+ *
+ * Branches to a loop are only seen after its head has been emitted, so the
+ * ranges to clear are recorded at the loop's end in the first traverse (see
+ * handle_block_end_ref_clear), and emitted here in the second traverse. */
+static bool
+handle_loop_head_ref_clear(WASMLoaderContext *loader_ctx, BranchBlock *block,
+                           char *error_buf, uint32 error_buf_size)
+{
+    uint32 idx = loader_ctx->loop_count++;
+
+    block->loop_idx = idx;
+
+    if (!loader_ctx->p_code_compiled) {
+        /* First traverse: reserve an entry, filled at the loop's end */
+        if (idx >= loader_ctx->loop_ref_clear_capacity) {
+            uint32 old_capacity = loader_ctx->loop_ref_clear_capacity;
+            uint32 new_capacity = old_capacity ? old_capacity * 2 : 8;
+            struct LoopRefClear *new_buf;
+            uint64 size;
+
+            while (new_capacity <= idx)
+                new_capacity *= 2;
+            size = sizeof(struct LoopRefClear) * (uint64)new_capacity;
+            if (!(new_buf = loader_malloc(size, error_buf, error_buf_size)))
+                return false;
+            if (loader_ctx->loop_ref_clears) {
+                bh_memcpy_s(
+                    new_buf, (uint32)size, loader_ctx->loop_ref_clears,
+                    (uint32)(sizeof(struct LoopRefClear) * old_capacity));
+                wasm_runtime_free(loader_ctx->loop_ref_clears);
+            }
+            loader_ctx->loop_ref_clears = new_buf;
+            loader_ctx->loop_ref_clear_capacity = new_capacity;
+        }
+        memset(&loader_ctx->loop_ref_clears[idx], 0,
+               sizeof(struct LoopRefClear));
+    }
+    else {
+        /* Second traverse: emit what the first traverse recorded. The
+           emitted instructions must match the size accounted for in the
+           first traverse, so the mask recorded then is used as is. */
+        struct LoopRefClear *clear;
+        uint16 win_start, win_end;
+
+        bh_assert(idx < loader_ctx->loop_ref_clear_capacity);
+        if (idx >= loader_ctx->loop_ref_clear_capacity)
+            return true;
+
+        clear = &loader_ctx->loop_ref_clears[idx];
+        if (clear->emit_mask) {
+            get_branch_target_window(block, &win_start, &win_end);
+            emit_ref_clear_ranges(loader_ctx, clear->emit_mask, clear->start,
+                                  clear->end, win_start, win_end);
+        }
+    }
+
+    return true;
+}
+
+/* Called at a block's end (after it was popped and its branch targets were
+ * patched to the current position, so its branches land right here) */
+static void
+handle_block_end_ref_clear(WASMLoaderContext *loader_ctx, BranchBlock *block)
+{
+    uint16 win_start, win_end;
+    uint8 mask;
+
+    if (block->label_type == LABEL_TYPE_FUNCTION)
+        return;
+
+    get_branch_target_window(block, &win_start, &win_end);
+    mask = get_ref_clear_mask(block->ref_clear_start, block->ref_clear_end,
+                              win_start, win_end);
+
+    if (block->label_type == LABEL_TYPE_LOOP) {
+        /* Branches to a loop land at its head, see
+           handle_loop_head_ref_clear. Only record in the first traverse,
+           and account for the size of the instructions that the second
+           traverse will emit at the loop head. */
+        if (!loader_ctx->p_code_compiled
+            && block->loop_idx < loader_ctx->loop_ref_clear_capacity) {
+            struct LoopRefClear *clear =
+                &loader_ctx->loop_ref_clears[block->loop_idx];
+            clear->start = block->ref_clear_start;
+            clear->end = block->ref_clear_end;
+            clear->emit_mask = mask;
+            emit_ref_clear_ranges(loader_ctx, mask, clear->start, clear->end,
+                                  win_start, win_end);
+        }
+        return;
+    }
+
+    emit_ref_clear_ranges(loader_ctx, mask, block->ref_clear_start,
+                          block->ref_clear_end, win_start, win_end);
+}
+#endif /* end of WASM_ENABLE_GC != 0 */
+
 static bool
 wasm_loader_emit_br_info(WASMLoaderContext *ctx, BranchBlock *frame_csp,
                          bool is_br, char *error_buf, uint32 error_buf_size)
@@ -9935,6 +10228,11 @@ wasm_loader_emit_br_info(WASMLoaderContext *ctx, BranchBlock *frame_csp,
                                             &reftype_map_count);
 #endif
 
+#if WASM_ENABLE_GC != 0
+    record_branch_discarded_refs(ctx, frame_csp,
+                                 arity ? wasm_get_cell_num(types, arity) : 0);
+#endif
+
     /* Part a */
     emit_uint32(ctx, arity);
 
@@ -9961,6 +10259,13 @@ wasm_loader_emit_br_info(WASMLoaderContext *ctx, BranchBlock *frame_csp,
         else
             dynamic_offset =
                 frame_csp->dynamic_offset + wasm_get_cell_num(types, arity);
+        /* The branch writes its values to the dst slots below
+           dynamic_offset, so the frame must have room for them. Without
+           this, e.g. `(func (result f64) (br 0 (f64.const 1)))` gets a frame
+           without operand cells and the interpreter writes the value past
+           the frame's operand area, onto its frame_ref area (GC) */
+        if (dynamic_offset > ctx->max_dynamic_offset)
+            ctx->max_dynamic_offset = dynamic_offset;
         if (is_br)
             ctx->dynamic_offset = dynamic_offset;
         for (i = (int32)arity - 1; i >= 0; i--) {
@@ -12332,6 +12637,12 @@ re_scan:
                     if (opcode == WASM_OP_LOOP) {
                         (loader_ctx->frame_csp - 1)->code_compiled =
                             loader_ctx->p_code_compiled;
+#if WASM_ENABLE_GC != 0
+                        if (!handle_loop_head_ref_clear(
+                                loader_ctx, loader_ctx->frame_csp - 1,
+                                error_buf, error_buf_size))
+                            goto fail;
+#endif
                     }
                 }
 #if WASM_ENABLE_EXCE_HANDLING != 0
@@ -12759,6 +13070,11 @@ re_scan:
 
                 apply_label_patch(loader_ctx, 0, PATCH_END);
                 free_label_patch_list(loader_ctx->frame_csp);
+#if WASM_ENABLE_GC != 0
+                /* Branches to this block land here: clear the ref flags of
+                   the operands they discarded */
+                handle_block_end_ref_clear(loader_ctx, loader_ctx->frame_csp);
+#endif
                 if (loader_ctx->frame_csp->label_type == LABEL_TYPE_FUNCTION) {
                     int32 idx;
                     uint8 ret_type;
@@ -13327,6 +13643,15 @@ re_scan:
                 }
 
                 if (available_stack_cell > 0) {
+#if WASM_ENABLE_GC != 0 && WASM_ENABLE_FAST_INTERP != 0
+                    /* A dropped reference must have the ref flag of its
+                       slot cleared, otherwise the slot is reused for a
+                       non-reference value while still flagged and the GC
+                       treats that number as an object pointer */
+                    uint8 drop_type = *(loader_ctx->frame_ref - 1);
+                    bool drop_is_ref = wasm_is_type_reftype(drop_type)
+                                       && !wasm_is_reftype_i31ref(drop_type);
+#endif
 #if WASM_ENABLE_GC != 0
                     if (wasm_is_type_multi_byte_type(
                             *(loader_ctx->frame_ref - 1))) {
@@ -13348,6 +13673,13 @@ re_scan:
                             && (*(loader_ctx->frame_offset)
                                 < loader_ctx->max_dynamic_offset))
                             loader_ctx->dynamic_offset--;
+#if WASM_ENABLE_GC != 0
+                        if (drop_is_ref
+                            && is_dynamic_operand_slot(
+                                loader_ctx, *(loader_ctx->frame_offset)))
+                            emit_clear_frame_refs(
+                                loader_ctx, *(loader_ctx->frame_offset), 1);
+#endif
 #endif
                     }
                     else if (is_64bit_type(*(loader_ctx->frame_ref - 1))) {
@@ -13364,6 +13696,14 @@ re_scan:
                             && (*(loader_ctx->frame_offset)
                                 < loader_ctx->max_dynamic_offset))
                             loader_ctx->dynamic_offset -= 2;
+#if WASM_ENABLE_GC != 0
+                        /* on 64-bit targets a reference spans 2 cells */
+                        if (drop_is_ref
+                            && is_dynamic_operand_slot(
+                                loader_ctx, *(loader_ctx->frame_offset)))
+                            emit_clear_frame_refs(
+                                loader_ctx, *(loader_ctx->frame_offset), 2);
+#endif
 #endif
                     }
 #if WASM_ENABLE_SIMD != 0
